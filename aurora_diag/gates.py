@@ -201,6 +201,7 @@ def gate_gpu_scale(machine, timeout=15.0, idle_wait=0.3, redactor=None):
 
     dev = gs[0]
     opp, oerr = timed(gpu.opp_table_hz, min(timeout, 5.0), dev["path"])
+    opp_mhz = []
     if oerr:
         checks.append(_row("gpu.opp_table", "warn", "OPP table probe " + oerr))
         opp = []
@@ -208,7 +209,6 @@ def gate_gpu_scale(machine, timeout=15.0, idle_wait=0.3, redactor=None):
         opp_mhz = [round(h / 1e6, 1) for h in opp]
         checks.append(_row("gpu.opp_table", "pass", "%d OPP states (%g-%g MHz)" % (len(opp), min(opp_mhz), max(opp_mhz))))
     else:
-        opp_mhz = []
         checks.append(_row("gpu.opp_table", "warn", "no DT opp-table-gpu entries exposed"))
 
     before, berr = timed(_gpu_sample, min(timeout, 5.0), dev)
@@ -254,47 +254,55 @@ def gate_gpu_scale(machine, timeout=15.0, idle_wait=0.3, redactor=None):
         else:
             checks.append(_row("gpu.workload", "pass", "%s completed cleanly" % wname))
 
-        after, _ = timed(_gpu_sample, min(timeout, 5.0), dev)
+        after, aerr = timed(_gpu_sample, min(timeout, 5.0), dev)
         t_idle0 = time.monotonic_ns()
         if idle_wait > 0:
             time.sleep(idle_wait)
-        after_idle, _ = timed(_gpu_sample, min(timeout, 5.0), dev)
+        after_idle, ierr = timed(_gpu_sample, min(timeout, 5.0), dev)
         dt_idle_ns = max(1, time.monotonic_ns() - t_idle0)
 
-        if werr is None and wrc == 0 and after is not None and after_idle is not None:
-            peak_busy = max(
-                [x["busy_ns"] for x in (during, after) if x and x.get("busy_ns") is not None] or [None]
-            ) if any(x and x.get("busy_ns") is not None for x in (during, after)) else None
-            peak_eng = max(
-                [x["total_engine_ns"] for x in (during, after) if x] or [0]
-            )
-            busy_delta = (peak_busy - before["busy_ns"]) if (peak_busy is not None and before.get("busy_ns") is not None) else None
-            eng_delta = peak_eng - before.get("total_engine_ns", 0)
-            has_counters = (busy_delta is not None) or bool(before.get("engines_ns") or (during and during.get("engines_ns")) or after.get("engines_ns"))
-
-            if not has_counters:
-                checks.append(_row("gpu.scaling", "warn", "neither busy_ns nor drm-engine-* counters exposed"))
+        if werr is None and wrc == 0:
+            if aerr or after is None or ierr or after_idle is None:
+                errs = []
+                if aerr or after is None:
+                    errs.append("post-load sample " + (aerr or "failed"))
+                if ierr or after_idle is None:
+                    errs.append("post-idle sample " + (ierr or "failed"))
+                checks.append(_row("gpu.scaling", "fail", "; ".join(errs)))
             else:
-                rose = (busy_delta is not None and busy_delta > 0) or (eng_delta > 0)
-                idle_busy_delta = (after_idle["busy_ns"] - after["busy_ns"]) if (
-                    after_idle.get("busy_ns") is not None and after.get("busy_ns") is not None) else None
-                idle_eng_delta = after_idle.get("total_engine_ns", 0) - after.get("total_engine_ns", 0)
-                if idle_busy_delta is not None:
-                    returned_idle = (idle_busy_delta <= 0) or ((idle_busy_delta / dt_idle_ns) < 0.25)
-                else:
-                    returned_idle = (idle_eng_delta <= 0) or ((idle_eng_delta / dt_idle_ns) < 0.25)
+                peak_busy = max(
+                    [x["busy_ns"] for x in (during, after) if x and x.get("busy_ns") is not None] or [None]
+                ) if any(x and x.get("busy_ns") is not None for x in (during, after)) else None
+                peak_eng = max(
+                    [x["total_engine_ns"] for x in (during, after) if x] or [0]
+                )
+                busy_delta = (peak_busy - before["busy_ns"]) if (peak_busy is not None and before.get("busy_ns") is not None) else None
+                eng_delta = peak_eng - before.get("total_engine_ns", 0)
+                has_counters = (busy_delta is not None) or bool(before.get("engines_ns") or (during and during.get("engines_ns")) or after.get("engines_ns"))
 
-                if not rose:
-                    checks.append(_row("gpu.scaling", "warn",
-                                       "GPU counters did not rise under %s (busy_delta=%s, engine_delta=%d ns)" % (
-                                           wname, busy_delta, eng_delta)))
-                elif not returned_idle:
-                    checks.append(_row("gpu.scaling", "warn",
-                                       "GPU counters rose under load but stayed active during idle window"))
+                if not has_counters:
+                    checks.append(_row("gpu.scaling", "warn", "neither busy_ns nor drm-engine-* counters exposed"))
                 else:
-                    checks.append(_row("gpu.scaling", "pass",
-                                       "activity rose under load (busy_delta=%s ns, engine_delta=%d ns) and returned to idle" % (
-                                           busy_delta, eng_delta)))
+                    rose = (busy_delta is not None and busy_delta > 0) or (eng_delta > 0)
+                    idle_busy_delta = (after_idle["busy_ns"] - after["busy_ns"]) if (
+                        after_idle.get("busy_ns") is not None and after.get("busy_ns") is not None) else None
+                    idle_eng_delta = after_idle.get("total_engine_ns", 0) - after.get("total_engine_ns", 0)
+                    if idle_busy_delta is not None:
+                        returned_idle = (idle_busy_delta <= 0) or ((idle_busy_delta / dt_idle_ns) < 0.25)
+                    else:
+                        returned_idle = (idle_eng_delta <= 0) or ((idle_eng_delta / dt_idle_ns) < 0.25)
+
+                    if not rose:
+                        checks.append(_row("gpu.scaling", "warn",
+                                           "GPU counters did not rise under %s (busy_delta=%s, engine_delta=%d ns)" % (
+                                               wname, busy_delta, eng_delta)))
+                    elif not returned_idle:
+                        checks.append(_row("gpu.scaling", "warn",
+                                           "GPU counters rose under load but stayed active during idle window"))
+                    else:
+                        checks.append(_row("gpu.scaling", "pass",
+                                           "activity rose under load (busy_delta=%s ns, engine_delta=%d ns) and returned to idle" % (
+                                               busy_delta, eng_delta)))
 
     dmesg_after, _ = timed(_dmesg_fresh, min(timeout, 5.0))
     drow, dlines = _check_dmesg_delta("gpu.dmesg", dmesg_before, dmesg_after, GPU_FAULT_RE)
@@ -632,6 +640,8 @@ def gate_display(machine, require_external=False, redactor=None):
             checks.append(_row("display.internal", "fail", "%s status is %s" % (panel["name"], panel.get("status"))))
         elif not panel.get("modes") and not kinfo.get("active_mode"):
             checks.append(_row("display.internal", "fail", "%s has no modes" % panel["name"]))
+        elif kinfo.get("link_status") == "Bad":
+            checks.append(_row("display.internal", "fail", "%s DRM link-status is Bad" % panel["name"]))
         elif ped and "error" in ped:
             checks.append(_row("display.internal", "fail", "%s EDID invalid: %s" % (panel["name"], ped["error"])))
         else:
@@ -644,34 +654,35 @@ def gate_display(machine, require_external=False, redactor=None):
         else:
             checks.append(_row("display.internal", "fail", "no connected internal or external display found"))
 
-    if not connected_ext:
-        if require_external:
-            checks.append(_row("display.external", "fail", "no connected external display (--require-external)"))
-        else:
-            checks.append(_row("display.external", "pass", "no external display connected (not required)"))
-    else:
-        for c in connected_ext:
-            kinfo = _kms_props_summary(kmap.get(c["name"]))
-            rec = dict(c, kms=kinfo)
-            details["external"].append(rec)
-            cname = "display.external.%s" % c["connector"]
-            ced = c.get("edid")
-            if not ced or "error" in ced:
-                why = ced["error"] if isinstance(ced, dict) and "error" in ced else "no EDID"
-                checks.append(_row(cname, "fail", "%s EDID unparseable (%s)" % (c["name"], why)))
-            elif not c.get("modes") and not kinfo.get("active_mode"):
-                checks.append(_row(cname, "fail", "%s has no active or available modes" % c["name"]))
-            elif kinfo.get("link_status") == "Bad":
-                checks.append(_row(cname, "fail", "%s DRM link-status is Bad" % c["name"]))
-            elif c.get("enabled") != "enabled":
-                checks.append(_row(cname, "warn", "%s connected with EDID (%s) but not enabled" % (
-                    c["name"], ced.get("manufacturer") or "unknown")))
+    if not eerr:
+        if not connected_ext:
+            if require_external:
+                checks.append(_row("display.external", "fail", "no connected external display (--require-external)"))
             else:
-                mode_str = c["modes"][0] if c.get("modes") else "KMS active"
-                vrr_tag = " VRR" if (kinfo.get("vrr_capable") or ced.get("vrr_hint")) else ""
-                hdr_tag = " HDR" if ced.get("hdr") else ""
-                checks.append(_row(cname, "pass", "%s %s (%s%s%s)" % (
-                    c["name"], ced.get("manufacturer") or "EDID ok", mode_str, vrr_tag, hdr_tag)))
+                checks.append(_row("display.external", "pass", "no external display connected (not required)"))
+        else:
+            for c in connected_ext:
+                kinfo = _kms_props_summary(kmap.get(c["name"]))
+                rec = dict(c, kms=kinfo)
+                details["external"].append(rec)
+                cname = "display.external.%s" % c["connector"]
+                ced = c.get("edid")
+                if not ced or "error" in ced:
+                    why = ced["error"] if isinstance(ced, dict) and "error" in ced else "no EDID"
+                    checks.append(_row(cname, "fail", "%s EDID unparseable (%s)" % (c["name"], why)))
+                elif not c.get("modes") and not kinfo.get("active_mode"):
+                    checks.append(_row(cname, "fail", "%s has no active or available modes" % c["name"]))
+                elif kinfo.get("link_status") == "Bad":
+                    checks.append(_row(cname, "fail", "%s DRM link-status is Bad" % c["name"]))
+                elif c.get("enabled") != "enabled":
+                    checks.append(_row(cname, "warn", "%s connected with EDID (%s) but not enabled" % (
+                        c["name"], ced.get("manufacturer") or "unknown")))
+                else:
+                    mode_str = c["modes"][0] if c.get("modes") else "KMS active"
+                    vrr_tag = " VRR" if (kinfo.get("vrr_capable") or ced.get("vrr_hint")) else ""
+                    hdr_tag = " HDR" if ced.get("hdr") else ""
+                    checks.append(_row(cname, "pass", "%s %s (%s%s%s)" % (
+                        c["name"], ced.get("manufacturer") or "EDID ok", mode_str, vrr_tag, hdr_tag)))
 
     dmesg_after, _ = timed(_dmesg_fresh, 5.0)
     drow, dlines = _check_dmesg_delta("display.dmesg", dmesg_before, dmesg_after, DISPLAY_FAULT_RE)

@@ -252,6 +252,61 @@ class TestGateGpuScale(GateTestBase):
         self.assertEqual(doc["result"], "fail")
         self.assertEqual(doc["exit"], 2)
 
+    def test_gpu_scale_opp_probe_error_warns_without_crashing(self):
+        self._add_gpu()
+        with mock.patch.object(gates.gpu, "opp_table_hz", side_effect=OSError("boom")), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(subsystems, "dmesg", return_value=[]):
+            doc = gates.gate_gpu_scale(Machine(), timeout=5.0, idle_wait=0.0, redactor=self._redactor())
+        self.assertEqual(doc["details"]["gpus"][0]["opp_MHz"], [])
+        orow = next(c for c in doc["checks"] if c["name"] == "gpu.opp_table")
+        self.assertEqual(orow["level"], "warn")
+        self.assertEqual(doc["exit"], 1)
+
+    def test_gpu_scale_post_workload_sample_errors_fail_and_propagate(self):
+        self._add_gpu(busy_ns=1_000_000, engine_ns=500_000)
+
+        class FakeProc:
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return ("ok", "")
+
+        good = {"busy_ns": 1_000_000, "engines_ns": {}, "total_engine_ns": 0, "client_count": 0}
+        for fail_idx, label in ((2, "post-load"), (3, "post-idle")):
+            calls = {"n": 0}
+
+            def sample_side_effect(dev):
+                idx = calls["n"]
+                calls["n"] += 1
+                if idx == fail_idx:
+                    raise OSError("sample io error")
+                return dict(good)
+
+            with self.subTest(missing=label), \
+                 mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/gpubench-vk" if n == "gpubench-vk" else None), \
+                 mock.patch("subprocess.Popen", return_value=FakeProc()), \
+                 mock.patch.object(gates, "_gpu_sample", side_effect=sample_side_effect), \
+                 mock.patch.object(subsystems, "dmesg", return_value=[]):
+                doc = gates.gate_gpu_scale(Machine(), timeout=5.0, idle_wait=0.0, redactor=self._redactor())
+                self.assertEqual(doc["result"], "fail")
+                self.assertEqual(doc["exit"], 2)
+                srow = next(c for c in doc["checks"] if c["name"] == "gpu.scaling")
+                self.assertEqual(srow["level"], "fail")
+                self.assertIn(label, srow["reason"])
+
+            calls["n"] = 0
+            with self.subTest(missing=label, via="all"), \
+                 mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/gpubench-vk" if n == "gpubench-vk" else None), \
+                 mock.patch("subprocess.Popen", return_value=FakeProc()), \
+                 mock.patch.object(gates, "_gpu_sample", side_effect=sample_side_effect), \
+                 mock.patch.object(subsystems, "dmesg", return_value=[]):
+                all_doc = gates.gate_all(Machine(), timeout=5.0, video_timeout=2.0, duration=0.0, redactor=self._redactor())
+                self.assertEqual(all_doc["result"], "fail")
+                self.assertEqual(all_doc["exit"], 2)
+                srow = next(c for c in all_doc["checks"] if c["name"] == "gpu.scaling")
+                self.assertEqual(srow["level"], "fail")
+
 
 class TestGateVideo(GateTestBase):
     def _add_v4l2(self):
@@ -391,6 +446,34 @@ class TestGateDisplay(GateTestBase):
             doc = gates.gate_display(Machine(), require_external=False, redactor=self._redactor())
         self.assertEqual(doc["result"], "fail")
         self.assertEqual(doc["exit"], 2)
+
+    def test_display_fail_bad_internal_link_status(self):
+        self._add_internal()
+        self._add_external(_make_edid(name="External 4K"))
+        kmap = {
+            "card1-eDP-1": {"props": {"link-status": {"value": "Bad"}}, "modes": [], "crtc": {}},
+        }
+        with mock.patch.object(gates, "_kms_connectors", return_value=kmap), \
+             mock.patch.object(subsystems, "dmesg", return_value=[]):
+            doc = gates.gate_display(Machine(), require_external=True, redactor=self._redactor())
+        self.assertEqual(doc["result"], "fail")
+        self.assertEqual(doc["exit"], 2)
+        irow = next(c for c in doc["checks"] if c["name"] == "display.internal")
+        self.assertEqual(irow["level"], "fail")
+        self.assertIn("link-status is Bad", irow["reason"])
+
+    def test_display_external_probe_error_emits_single_fail_row(self):
+        self._add_internal()
+        for req in (False, True):
+            with self.subTest(require_external=req), \
+                 mock.patch.object(display, "external_connectors", side_effect=OSError("drm err")), \
+                 mock.patch.object(subsystems, "dmesg", return_value=[]):
+                doc = gates.gate_display(Machine(), require_external=req, redactor=self._redactor())
+            self.assertEqual(doc["result"], "fail")
+            self.assertEqual(doc["exit"], 2)
+            ext_rows = [c for c in doc["checks"] if c["name"] == "display.external"]
+            self.assertEqual(len(ext_rows), 1)
+            self.assertEqual(ext_rows[0]["level"], "fail")
 
 
 class TestGatePrivacyAndCli(GateTestBase):
