@@ -174,7 +174,7 @@ def _pick_gpu_workload():
     if gb:
         env = dict(os.environ)
         env.update({"GB_WARMUP_MS": "20", "GB_RUNS": "1", "GB_RUN_MS": "150", "GB_TIMED_RUNS": "1"})
-        return "gpubench-vk", [gb, "--lane", "compute", "--warmup-ms", "20",
+        return "gpubench-vk", [gb, "--test", "compute.light", "--warmup-ms", "20",
                                "--runs", "1", "--run-ms", "150", "--timed-runs", "1"], env
     vk = shutil.which("vulkaninfo")
     if vk:
@@ -404,7 +404,7 @@ def gate_video(machine, timeout=30.0, redactor=None):
             cmd = [
                 gst_launch, "-q",
                 "videotestsrc", "num-buffers=5", "!",
-                "video/x-raw,width=320,height=240,framerate=30/1", "!",
+                "video/x-raw,format=I420,width=320,height=240,framerate=30/1", "!",
                 sw_enc, "!", parser, "!", dec_elem, "!", "fakesink",
             ]
             res, rerr = timed(_run_cmd, per_codec_timeout + 1.0, cmd, per_codec_timeout)
