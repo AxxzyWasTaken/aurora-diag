@@ -794,6 +794,31 @@ def cmd_irq_watch(args, m):
                    for s in doc["readings"]) else 0
 
 
+def cmd_gate(args, m):
+    from . import gates
+    sub = args.gate_cmd or "all"
+    if sub == "gpu-scale":
+        doc = gates.gate_gpu_scale(m, timeout=args.timeout)
+    elif sub == "video":
+        doc = gates.gate_video(m, timeout=args.timeout)
+    elif sub == "power":
+        doc = gates.gate_power(m, duration=args.seconds, max_pstr_w=args.max_watts)
+    elif sub == "display":
+        doc = gates.gate_display(m, require_external=args.require_external)
+    else:
+        doc = gates.gate_all(m, timeout=getattr(args, "timeout", 15.0),
+                             duration=getattr(args, "seconds", 30.0),
+                             max_pstr_w=getattr(args, "max_watts", None),
+                             require_external=getattr(args, "require_external", False))
+    log.event("gate", gate=doc["gate"], result=doc["result"], exit=doc["exit"],
+              counts=doc["counts"], elapsed_s=doc["elapsed_s"])
+    if args.json:
+        print(json.dumps(doc, default=str))
+    else:
+        sys.stdout.write(gates.render(doc))
+    return doc["exit"]
+
+
 def parser():
     p = argparse.ArgumentParser(prog="aurora-diag", description=__doc__.splitlines()[0])
     p.add_argument("--version", action="version", version="aurora-diag " + __version__)
@@ -960,6 +985,23 @@ def parser():
     x.add_argument("--no-listen", action="store_true", help="skip the optional listening step (no prompt, no sound)")
     x.add_argument("--user", help="the desktop user whose PipeWire session to read (default: the sudo user)")
     x.add_argument("--out", help="report path without extension (default: ~user/aurora-dj-check-<time>)")
+
+    g = sub.add_parser("gate", help="shipping validation gates (gpu-scale, video, power, display, all); exit 0/1/2")
+    gs = g.add_subparsers(dest="gate_cmd")
+    x = gs.add_parser("gpu-scale", help="GPU OPP table, bounded headless workload, busy/fdinfo scaling, 0 new GPU/DART dmesg errors")
+    x.add_argument("--timeout", type=float, default=15.0, help="workload deadline in seconds (default 15)")
+    x = gs.add_parser("video", help="V4L2 discovery, VA-API VLD check, stateless decode & M2M encode, 0 new V4L2/DART dmesg errors")
+    x.add_argument("--timeout", type=float, default=30.0, help="per-probe deadline in seconds (default 30)")
+    x = gs.add_parser("power", help="sample macsmc_hwmon power rails and battery at 1 Hz with optional watt/baseline checks")
+    x.add_argument("--seconds", type=float, default=30.0, help="sampling duration in seconds (default 30)")
+    x.add_argument("--max-watts", type=float, default=None, help="fail if median Total System Power (PSTR) exceeds this limit")
+    x = gs.add_parser("display", help="internal panel and connected external connectors (EDID, modes, VRR/ProMotion, 0 new DCP/DRM errors)")
+    x.add_argument("--require-external", action="store_true", help="fail if no external display is connected")
+    x = gs.add_parser("all", help="run gpu-scale, video, power and display gates")
+    x.add_argument("--timeout", type=float, default=15.0, help="GPU workload deadline in seconds (default 15)")
+    x.add_argument("--seconds", type=float, default=30.0, help="power sampling duration in seconds (default 30)")
+    x.add_argument("--max-watts", type=float, default=None, help="fail if median Total System Power (PSTR) exceeds this limit")
+    x.add_argument("--require-external", action="store_true", help="fail if no external display is connected")
     return p
 
 
@@ -973,10 +1015,11 @@ COMMANDS = {
     "panic-log": cmd_panic_log,
     "dj-check": cmd_dj_check,
     "irq-watch": cmd_irq_watch,
+    "gate": cmd_gate,
 }
 
 
-DOCUMENT_COMMANDS = ("panic-log", "privacy-demo", "mic-standard", "status", "check", "snapshot", "diff", "report", "gpu", "ane", "compare", "clocks", "services", "show", "coverage", "irq-watch")
+DOCUMENT_COMMANDS = ("panic-log", "privacy-demo", "mic-standard", "status", "check", "snapshot", "diff", "report", "gpu", "ane", "compare", "clocks", "services", "show", "coverage", "irq-watch", "gate")
 GLOBAL_FLAGS = ("--json", "--allow-unknown", "--dry-run")
 
 

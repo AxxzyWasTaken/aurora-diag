@@ -17,7 +17,7 @@ import re
 import shutil
 import subprocess
 
-from . import control, log, sysfs
+from . import control, edid, log, sysfs
 
 NOTCH_PARAM = "/sys/module/appledrm/parameters/show_notch"
 
@@ -36,6 +36,41 @@ def connectors():
 
 def internal():
     return next((c for c in connectors() if "eDP" in c["name"]), None)
+
+
+def _edid_summary(parsed):
+    if not parsed:
+        return None
+    if "error" in parsed:
+        return {"error": parsed["error"]}
+    out = {
+        "manufacturer": parsed.get("manufacturer"),
+        "product_code": parsed.get("product_code"),
+        "vrr_hint": bool(parsed.get("vrr_hint")),
+        "hdr": bool(parsed.get("hdr")),
+    }
+    for k in ("name", "preferred", "range_vertical_Hz", "hdmi_vrr_Hz",
+              "freesync_Hz", "adaptive_sync", "hdr_static_metadata"):
+        if k in parsed:
+            out[k] = parsed[k]
+    return out
+
+
+def external_connectors():
+    """Non-internal DRM connectors (HDMI-*, DP-*, etc.) with status, modes,
+    and a redacted EDID summary (never serial numbers)."""
+    out = []
+    for c in connectors():
+        short = c["name"].split("-", 1)[1] if "-" in c["name"] else c["name"]
+        if short.startswith(("eDP", "DSI")):
+            continue
+        blob = edid.edid_file("/sys/class/drm/%s/edid" % c["name"])
+        parsed = edid.edid(blob) if blob else None
+        rec = dict(c)
+        rec["connector"] = short
+        rec["edid"] = _edid_summary(parsed)
+        out.append(rec)
+    return out
 
 
 def reprobe(name):
