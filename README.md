@@ -15,6 +15,10 @@ Every tile opens a live drill-down (click it, or Tab to it and press Enter). The
 
 ## Quick start
 
+For [post-install qualification](docs/SHIPPING.md), run `sudo aurora-diag gate shipping --json`.
+Use `gate platform` for a quick read-only inventory or a before/after sleep comparison.
+The combined suite also runs headless GPU and media workloads.
+
     aurora-diag status                   # what works: kernel, fleet, boot chain, firmware, each block reported vs working
     aurora-diag check                    # pass/warn/fail per block and service, exit 0/1/2
     aurora-diag snapshot -o good.json    # remember a known-good boot

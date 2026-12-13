@@ -11,11 +11,14 @@ output strings through `privacy.Redactor`, and returns a structured
     2  fail
 """
 
+import json
 import os
 import re
 import shutil
 import statistics
 import subprocess
+import sys
+import tempfile
 import time
 
 from . import comparison, demos, display, edid, gpu, kms, privacy, sources, subsystems, sysfs
@@ -39,10 +42,26 @@ POWER_RAIL_LABELS = {
 }
 
 STATELESS_DECODERS = (
-    ("h264", "v4l2slh264dec", ("x264enc", "avenc_h264", "openh264enc"), "h264parse"),
-    ("h265", "v4l2slh265dec", ("x265enc", "avenc_hevc"), "h265parse"),
-    ("vp9", "v4l2slvp9dec", ("vp9enc", "avenc_vp9"), "vp9parse"),
-    ("av1", "v4l2slav1dec", ("av1enc", "svtav1enc", "rav1enc"), "av1parse"),
+    ("h264", "v4l2slh264dec", (
+        ("x264enc", "I420"),
+        ("avenc_h264", "I420"),
+        ("openh264enc", "I420"),
+        ("v4l2h264enc", "NV12"),
+    ), "h264parse"),
+    ("h265", "v4l2slh265dec", (
+        ("x265enc", "I420"),
+        ("avenc_hevc", "I420"),
+        ("v4l2h265enc", "NV12"),
+    ), "h265parse"),
+    ("vp9", "v4l2slvp9dec", (
+        ("vp9enc", "I420"),
+        ("avenc_vp9", "I420"),
+    ), "vp9parse"),
+    ("av1", "v4l2slav1dec", (
+        ("av1enc", "I420"),
+        ("svtav1enc", "I420"),
+        ("rav1enc", "I420"),
+    ), "av1parse"),
 )
 
 V4L2_ENCODERS = ("h264_v4l2m2m", "hevc_v4l2m2m")
@@ -159,7 +178,15 @@ def _gpu_sample(dev):
                     eng = k[len("drm-engine-"):]
                     engines_ns[eng] = engines_ns.get(eng, 0) + int(m.group(1))
     busy = stats.get("busy_ns")
+    compute_ns = None
+    if drv == "aurora-g16":
+        # CDM time is separate from the 3D busy counter on this driver.
+        text = sysfs.read_timeout("/sys/kernel/debug/aurora-g16/stats", timeout=1)
+        match = re.search(r"^compute: .*?\bbusy_us (\d+)", text or "", re.M)
+        if match:
+            compute_ns = int(match[1]) * 1000
     return {
+        "compute_ns": compute_ns,
         "busy_ns": busy if isinstance(busy, int) else None,
         "pstate": stats.get("pstate"),
         "util_device_percent": stats.get("util_device_percent"),
@@ -169,16 +196,17 @@ def _gpu_sample(dev):
     }
 
 
-def _pick_gpu_workload():
+def _pick_gpu_workload(node):
+    if node and sysfs.exists(node):
+        # Match the launcher's isolated import path, including installed layouts.
+        root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        code = ("import runpy,sys; sys.path.insert(0, sys.argv[1]); "
+                "runpy.run_module('aurora_diag.glload', run_name='__main__')")
+        return "gles-compute", [sys.executable, "-IB", "-c", code, root, node], None
     gb = shutil.which("gpubench-vk")
     if gb:
-        env = dict(os.environ)
-        env.update({"GB_WARMUP_MS": "20", "GB_RUNS": "1", "GB_RUN_MS": "150", "GB_TIMED_RUNS": "1"})
-        return "gpubench-vk", [gb, "--test", "compute.light", "--warmup-ms", "20",
-                               "--runs", "1", "--run-ms", "150", "--timed-runs", "1"], env
-    vk = shutil.which("vulkaninfo")
-    if vk:
-        return "vulkaninfo", [vk, "--summary"], None
+        return "gpubench-vk", [gb, "--test", "compute.light", "--depths", "1", "--warmup-ms", "100",
+                               "--runs", "1", "--run-ms", "500", "--verify"], None
     return None, None, None
 
 
@@ -199,31 +227,31 @@ def gate_gpu_scale(machine, timeout=15.0, idle_wait=0.3, redactor=None):
     checks.append(_row("gpu.discovery", "pass", "%d render device(s): %s" % (
         len(gs), ", ".join(d.get("driver") or d["device"] for d in gs))))
 
-    dev = gs[0]
+    dev = next((d for d in gs if (d.get("driver") or "").startswith(("aurora", "asahi"))), gs[0])
     opp, oerr = timed(gpu.opp_table_hz, min(timeout, 5.0), dev["path"])
     opp_mhz = []
     if oerr:
         checks.append(_row("gpu.opp_table", "warn", "OPP table probe " + oerr))
         opp = []
-    elif opp:
-        opp_mhz = [round(h / 1e6, 1) for h in opp]
-        checks.append(_row("gpu.opp_table", "pass", "%d OPP states (%g-%g MHz)" % (len(opp), min(opp_mhz), max(opp_mhz))))
+    elif opp and any(h >= 1000000 for h in opp):
+        opp_mhz = [round(h / 1e6, 1) for h in opp if h >= 1000000]
+        checks.append(_row("gpu.opp_table", "pass", "%d OPP states (%g-%g MHz)" % (len(opp_mhz), min(opp_mhz), max(opp_mhz))))
     else:
-        checks.append(_row("gpu.opp_table", "warn", "no DT opp-table-gpu entries exposed"))
+        checks.append(_row("gpu.opp_table", "warn", "no usable static GPU frequencies in DT"))
 
     before, berr = timed(_gpu_sample, min(timeout, 5.0), dev)
     if berr:
         checks.append(_row("gpu.counters", "fail", "before-load sample " + berr))
         before = {"busy_ns": None, "engines_ns": {}, "total_engine_ns": 0, "client_count": 0}
 
-    wname, wcmd, wenv = _pick_gpu_workload()
+    wname, wcmd, wenv = _pick_gpu_workload(dev.get("render_node"))
     during = None
     after = None
     after_idle = None
     workload_info = {"tool": wname}
 
     if not wcmd:
-        checks.append(_row("gpu.workload", "skip", "no headless GPU workload found (gpubench-vk or vulkaninfo)"))
+        checks.append(_row("gpu.workload", "skip", "no render node or gpubench-vk workload"))
     else:
         proc = None
         werr = None
@@ -235,7 +263,12 @@ def gate_gpu_scale(machine, timeout=15.0, idle_wait=0.3, redactor=None):
                 time.sleep(min(idle_wait, 0.2))
             during, _ = timed(_gpu_sample, min(timeout, 3.0), dev)
             try:
-                _, stderr = proc.communicate(timeout=timeout)
+                stdout, stderr = proc.communicate(timeout=timeout)
+                if proc.returncode == 0 and wname == "gles-compute":
+                    result = json.loads(stdout)
+                    if not isinstance(result, dict) or result.get("verified_words") != 6 or not result.get("dispatches"):
+                        raise ValueError("missing compute readback")
+                    workload_info.update(result)
                 wrc = proc.returncode
                 if wrc != 0 and stderr:
                     workload_info["stderr_tail"] = stderr.strip().splitlines()[-1][:200]
@@ -243,7 +276,7 @@ def gate_gpu_scale(machine, timeout=15.0, idle_wait=0.3, redactor=None):
                 proc.kill()
                 proc.communicate()
                 werr = "timed out after %gs" % timeout
-        except OSError as e:
+        except (OSError, ValueError) as e:
             werr = str(e)
 
         workload_info["returncode"] = wrc
@@ -270,27 +303,33 @@ def gate_gpu_scale(machine, timeout=15.0, idle_wait=0.3, redactor=None):
                     errs.append("post-idle sample " + (ierr or "failed"))
                 checks.append(_row("gpu.scaling", "fail", "; ".join(errs)))
             else:
-                peak_busy = max(
-                    [x["busy_ns"] for x in (during, after) if x and x.get("busy_ns") is not None] or [None]
-                ) if any(x and x.get("busy_ns") is not None for x in (during, after)) else None
+                key = "compute_ns" if all(isinstance(x.get("compute_ns"), int)
+                                          for x in (before, after, after_idle)) else "busy_ns"
+                peak_busy = max((x[key] for x in (during, after) if x and x.get(key) is not None), default=None)
                 peak_eng = max(
                     [x["total_engine_ns"] for x in (during, after) if x] or [0]
                 )
-                busy_delta = (peak_busy - before["busy_ns"]) if (peak_busy is not None and before.get("busy_ns") is not None) else None
+                busy_delta = (peak_busy - before[key]) if (peak_busy is not None and before.get(key) is not None) else None
                 eng_delta = peak_eng - before.get("total_engine_ns", 0)
                 has_counters = (busy_delta is not None) or bool(before.get("engines_ns") or (during and during.get("engines_ns")) or after.get("engines_ns"))
 
+                initial = before.get("pstate")
+                states = [s["pstate"] for s in (during, after) if s and isinstance(s.get("pstate"), int)]
+                if not isinstance(initial, int) or not states or max(states) <= initial:
+                    checks.append(_row("gpu.pstate", "warn", "no measured rise in GPU performance state"))
+                else:
+                    checks.append(_row("gpu.pstate", "pass", "GPU pstate %d to %d" % (initial, max(states))))
                 if not has_counters:
                     checks.append(_row("gpu.scaling", "warn", "neither busy_ns nor drm-engine-* counters exposed"))
                 else:
                     rose = (busy_delta is not None and busy_delta > 0) or (eng_delta > 0)
-                    idle_busy_delta = (after_idle["busy_ns"] - after["busy_ns"]) if (
-                        after_idle.get("busy_ns") is not None and after.get("busy_ns") is not None) else None
+                    idle_busy_delta = (after_idle[key] - after[key]) if (
+                        after_idle.get(key) is not None and after.get(key) is not None) else None
                     idle_eng_delta = after_idle.get("total_engine_ns", 0) - after.get("total_engine_ns", 0)
-                    if idle_busy_delta is not None:
-                        returned_idle = (idle_busy_delta <= 0) or ((idle_busy_delta / dt_idle_ns) < 0.25)
+                    if busy_delta is not None and busy_delta > 0 and idle_busy_delta is not None:
+                        returned_idle = 0 <= idle_busy_delta < dt_idle_ns / 4
                     else:
-                        returned_idle = (idle_eng_delta <= 0) or ((idle_eng_delta / dt_idle_ns) < 0.25)
+                        returned_idle = 0 <= idle_eng_delta < dt_idle_ns / 4
 
                     if not rose:
                         checks.append(_row("gpu.scaling", "warn",
@@ -327,6 +366,53 @@ def _gst_has_element(gst_inspect, name, timeout):
         return True
     rc, _, _, err = _run_cmd([gst_inspect, name], min(timeout, 5.0))
     return err is None and rc == 0
+
+
+def _gst_encoder_init_error(err_out):
+    """True when GStreamer failed in the feeder encoder (`gate_enc`), not `gate_dec`."""
+    if not err_out:
+        return False
+    has_enc_err = bool(re.search(
+        r"ERROR:\s+from element\s+\S+:gate_enc:|Failed to create OpenH264 encoder",
+        err_out))
+    has_dec_err = bool(re.search(
+        r"ERROR:\s+from element\s+\S+:gate_dec:",
+        err_out))
+    return has_enc_err and not has_dec_err
+
+
+def _gst_error_summary(err_out, rc):
+    lines = [ln.strip() for ln in (err_out or "").splitlines() if ln.strip()]
+    for ln in lines:
+        if ln.startswith("ERROR: from element"):
+            return ln[:140]
+    return lines[-1][:140] if lines else "exit %d" % rc
+
+
+def _va_decode(ffmpeg, node, codec, timeout):
+    """Require hardware surfaces and count the downloaded frames on VA-only images."""
+    encoder, options = {
+        "h264": ("libx264", ["-preset", "ultrafast"]),
+        "h265": ("libx265", ["-preset", "ultrafast", "-x265-params", "pools=1"]),
+        "vp9": ("libvpx-vp9", ["-deadline", "realtime"]),
+        "av1": ("libaom-av1", ["-cpu-used", "8"]),
+    }[codec]
+    common = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    with tempfile.TemporaryDirectory(prefix="aurora-diag-video-") as tmp:
+        clip = os.path.join(tmp, "fixture.mkv")
+        rc, _, stderr, err = _run_cmd(common + [
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30",
+            "-frames:v", "5", "-c:v", encoder, "-threads", "2", *options, clip], timeout)
+        if err or rc != 0:
+            return "skip", "cannot generate fixture with " + encoder
+        rc, out, stderr, err = _run_cmd(common + [
+            "-xerror", "-hwaccel", "vaapi", "-hwaccel_device", node,
+            "-hwaccel_output_format", "vaapi", "-i", clip, "-vf", "hwdownload,format=nv12",
+            "-frames:v", "5", "-f", "framecrc", "-"], timeout)
+        if err or rc != 0:
+            return "fail", err or _gst_error_summary(stderr, rc)
+        frames = len(re.findall(r"^0,.*0x[0-9a-f]+\s*$", out, re.M))
+        return ("pass" if frames == 5 else "fail"), "VA-API downloaded %d/5 frames" % frames
 
 
 def gate_video(machine, timeout=30.0, redactor=None):
@@ -384,48 +470,83 @@ def gate_video(machine, timeout=30.0, redactor=None):
     if not gst_launch:
         checks.append(_row("video.decode", "skip", "gst-launch-1.0 not installed"))
     else:
-        for codec, dec_elem, sw_encs, parser in STATELESS_DECODERS:
+        for codec, dec_elem, enc_cands, parser in STATELESS_DECODERS:
             cname = "video.decode.%s" % codec
             has_dec, ierr = timed(_gst_has_element, min(timeout, 5.0), gst_inspect, dec_elem, timeout)
             if ierr or not has_dec:
                 details["decode"][codec] = {"element": dec_elem, "status": "skip"}
                 checks.append(_row(cname, "skip", "%s element not available" % dec_elem))
                 continue
-            sw_enc = None
-            for cand in sw_encs:
+            avail_encs = []
+            for cand, raw_fmt in enc_cands:
                 ok_enc, _ = timed(_gst_has_element, min(timeout, 5.0), gst_inspect, cand, timeout)
                 if ok_enc:
-                    sw_enc = cand
-                    break
-            if not sw_enc:
+                    avail_encs.append((cand, raw_fmt))
+            if not avail_encs:
+                cand_names = "/".join(c for c, _ in enc_cands)
                 details["decode"][codec] = {"element": dec_elem, "status": "skip"}
-                checks.append(_row(cname, "skip", "no software encoder (%s) to feed %s" % ("/".join(sw_encs), dec_elem)))
+                checks.append(_row(cname, "skip", "no encoder (%s) to feed %s" % (cand_names, dec_elem)))
                 continue
-            cmd = [
-                gst_launch, "-q",
-                "videotestsrc", "num-buffers=5", "!",
-                "video/x-raw,format=I420,width=320,height=240,framerate=30/1", "!",
-                sw_enc, "!", parser, "!", dec_elem, "!", "fakesink",
-            ]
-            res, rerr = timed(_run_cmd, per_codec_timeout + 1.0, cmd, per_codec_timeout)
-            if rerr:
-                details["decode"][codec] = {"element": dec_elem, "status": "fail", "error": rerr}
-                checks.append(_row(cname, "fail", "%s %s" % (dec_elem, rerr)))
-                continue
-            rc, _, err_out, cmd_err = res
-            if cmd_err:
-                details["decode"][codec] = {"element": dec_elem, "status": "fail", "error": cmd_err}
-                checks.append(_row(cname, "fail", "%s %s" % (dec_elem, cmd_err)))
-            elif rc == 0:
-                details["decode"][codec] = {"element": dec_elem, "status": "pass"}
-                checks.append(_row(cname, "pass", "%s decoded 5 frames to fakesink" % dec_elem))
-            else:
-                tail = err_out.strip().splitlines()[-1][:140] if err_out.strip() else "exit %d" % rc
-                details["decode"][codec] = {"element": dec_elem, "status": "fail", "error": tail}
+            enc_errors = []
+            handled = False
+            for enc_elem, raw_fmt in avail_encs:
+                cmd = [
+                    gst_launch, "-q",
+                    "videotestsrc", "num-buffers=5", "!",
+                    "video/x-raw,format=%s,width=320,height=240,framerate=30/1" % raw_fmt, "!",
+                    enc_elem, "name=gate_enc", "!", parser, "!",
+                    dec_elem, "name=gate_dec", "!", "fakesink",
+                ]
+                res, rerr = timed(_run_cmd, per_codec_timeout + 1.0, cmd, per_codec_timeout)
+                if rerr:
+                    details["decode"][codec] = {"element": dec_elem, "encoder": enc_elem, "status": "fail", "error": rerr}
+                    checks.append(_row(cname, "fail", "%s %s" % (dec_elem, rerr)))
+                    handled = True
+                    break
+                rc, _, err_out, cmd_err = res
+                if cmd_err:
+                    details["decode"][codec] = {"element": dec_elem, "encoder": enc_elem, "status": "fail", "error": cmd_err}
+                    checks.append(_row(cname, "fail", "%s %s" % (dec_elem, cmd_err)))
+                    handled = True
+                    break
+                if rc == 0:
+                    details["decode"][codec] = {"element": dec_elem, "encoder": enc_elem, "status": "pass"}
+                    checks.append(_row(cname, "pass", "%s decoded 5 frames to fakesink (via %s)" % (dec_elem, enc_elem)))
+                    handled = True
+                    break
+                tail = _gst_error_summary(err_out, rc)
+                if _gst_encoder_init_error(err_out):
+                    enc_errors.append("%s (%s)" % (enc_elem, tail))
+                    continue
+                details["decode"][codec] = {"element": dec_elem, "encoder": enc_elem, "status": "fail", "error": tail}
                 checks.append(_row(cname, "fail", "%s failed: %s" % (dec_elem, tail)))
+                handled = True
+                break
+            if not handled:
+                why = "; ".join(enc_errors)
+                details["decode"][codec] = {"element": dec_elem, "status": "skip", "error": why}
+                checks.append(_row(cname, "skip", "no working encoder to feed %s: %s" % (dec_elem, why[:140])))
+
+    # Distros may ship the VA-API request driver without GStreamer codecs.
+    # Only fill missing coverage. Never retry a decoder failure as a pass.
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg and details["vaapi"].get("vld_profiles") and any(
+            c["name"].startswith("video.decode") and c["level"] == "skip" for c in checks):
+        devs, _ = timed(gpu.gpus, 5)
+        node = next((d.get("render_node") for d in devs or []
+                     if (d.get("driver") or "").startswith(("asahi", "aurora"))), None)
+        if node:
+            checks = [c for c in checks if c["name"] != "video.decode"]
+            for codec, *_ in STATELESS_DECODERS:
+                if details["decode"].get(codec, {}).get("status", "skip") != "skip":
+                    continue
+                name = "video.decode." + codec
+                checks = [c for c in checks if c["name"] != name]
+                status, reason = _va_decode(ffmpeg, node, codec, per_codec_timeout)
+                details["decode"][codec] = {"element": "ffmpeg-vaapi", "status": status}
+                checks.append(_row(name, status, reason))
 
     # V4L2 M2M encode checks
-    ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         checks.append(_row("video.encode", "skip", "ffmpeg not installed"))
     else:
@@ -486,7 +607,7 @@ def _power_sample():
     return out
 
 
-def gate_power(machine, duration=30.0, max_pstr_w=None, interval=1.0, redactor=None):
+def gate_power(machine, duration=30.0, max_pstr_w=None, interval=1.0, redactor=None, scenario="unspecified"):
     t0 = time.monotonic()
     checks = []
     duration = max(0.0, float(duration))
@@ -515,6 +636,7 @@ def gate_power(machine, duration=30.0, max_pstr_w=None, interval=1.0, redactor=N
         }
 
     details = {
+        "scenario": scenario,
         "duration_s": duration,
         "interval_s": interval,
         "requested_samples": n_samples,
@@ -523,6 +645,8 @@ def gate_power(machine, duration=30.0, max_pstr_w=None, interval=1.0, redactor=N
         "baseline": None,
     }
 
+    if sample_errors or ("pstr" in rails and rails["pstr"]["samples"] != n_samples):
+        checks.append(_row("power.samples", "warn", "incomplete power sample window"))
     if not rails:
         checks.append(_row("power.rails", "fail", "no macsmc_hwmon or battery power rails exposed"))
     elif "pstr" not in rails:
@@ -557,7 +681,7 @@ def gate_power(machine, duration=30.0, max_pstr_w=None, interval=1.0, redactor=N
         compat = machine.compatible if machine else []
         matches = base["machine"] in (compat or [])
         binfo = {"machine": base["machine"], "matches": matches}
-        if matches and "pstr" in rails:
+        if matches and scenario == "idle" and "pstr" in rails:
             bm = next((m for m in base["metrics"] if m["id"] == "idle.pstr"), None)
             if bm and bm["value"]:
                 delta_pct = round(100.0 * (rails["pstr"]["median_W"] / bm["value"] - 1.0), 2)
@@ -611,6 +735,13 @@ def _kms_props_summary(kconn):
     }
 
 
+def _mode_label(conn, info):
+    mode = info.get("active_mode")
+    if mode:
+        return "%sx%s@%s Hz active" % (mode.get("w"), mode.get("h"), mode.get("refresh_Hz"))
+    return "%s advertised, active mode unknown" % conn["modes"][0]
+
+
 def gate_display(machine, require_external=False, redactor=None):
     t0 = time.monotonic()
     checks = []
@@ -629,7 +760,8 @@ def gate_display(machine, require_external=False, redactor=None):
         checks.append(_row("display.external", "fail", "external connector probe " + eerr))
         ext = []
 
-    connected_ext = [c for c in (ext or []) if c.get("status") == "connected"]
+    connected_ext = [c for c in (ext or []) if c.get("status") == "connected"
+                     and not c["connector"].startswith(("Virtual-", "Writeback-"))]
 
     if panel is not None:
         pblob = edid.edid_file("/sys/class/drm/%s/edid" % panel["name"])
@@ -645,7 +777,7 @@ def gate_display(machine, require_external=False, redactor=None):
         elif ped and "error" in ped:
             checks.append(_row("display.internal", "fail", "%s EDID invalid: %s" % (panel["name"], ped["error"])))
         else:
-            mode_str = panel["modes"][0] if panel.get("modes") else "KMS active"
+            mode_str = _mode_label(panel, kinfo)
             promo = " ProMotion" if kinfo.get("promotion") else (" VRR" if kinfo.get("vrr_capable") else "")
             checks.append(_row("display.internal", "pass", "%s connected (%s%s)" % (panel["name"], mode_str, promo)))
     elif not ierr:
@@ -678,7 +810,7 @@ def gate_display(machine, require_external=False, redactor=None):
                     checks.append(_row(cname, "warn", "%s connected with EDID (%s) but not enabled" % (
                         c["name"], ced.get("manufacturer") or "unknown")))
                 else:
-                    mode_str = c["modes"][0] if c.get("modes") else "KMS active"
+                    mode_str = _mode_label(c, kinfo)
                     vrr_tag = " VRR" if (kinfo.get("vrr_capable") or ced.get("vrr_hint")) else ""
                     hdr_tag = " HDR" if ced.get("hdr") else ""
                     checks.append(_row(cname, "pass", "%s %s (%s%s%s)" % (
@@ -694,20 +826,25 @@ def gate_display(machine, require_external=False, redactor=None):
 # -- gate: all ----------------------------------------------------------------
 
 def gate_all(machine, timeout=15.0, video_timeout=30.0, duration=30.0,
-             max_pstr_w=None, require_external=False, redactor=None):
+             max_pstr_w=None, require_external=False, redactor=None, platform=None):
     t0 = time.monotonic()
     red = redactor if redactor is not None else privacy.for_report()
-    sub = {
+    sub = {}
+    if platform is not None:
+        from .platform_gate import gate_platform
+        sub["platform"] = gate_platform(machine, redactor=red, **platform)
+    sub.update({
         "gpu-scale": gate_gpu_scale(machine, timeout=timeout, redactor=red),
         "video": gate_video(machine, timeout=video_timeout, redactor=red),
         "power": gate_power(machine, duration=duration, max_pstr_w=max_pstr_w, redactor=red),
         "display": gate_display(machine, require_external=require_external, redactor=red),
-    }
+    })
     checks = []
     for gname, doc in sub.items():
         for c in doc["checks"]:
             checks.append(dict(c, gate=gname))
-    return _finalize("all", machine, checks, {}, time.monotonic() - t0, redactor=red, gates=sub)
+    return _finalize("shipping" if platform is not None else "all", machine, checks, {},
+                     time.monotonic() - t0, redactor=red, gates=sub)
 
 
 # -- formatting ---------------------------------------------------------------

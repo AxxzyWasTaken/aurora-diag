@@ -797,12 +797,24 @@ def cmd_irq_watch(args, m):
 def cmd_gate(args, m):
     from . import gates
     sub = args.gate_cmd or "all"
-    if sub == "gpu-scale":
+    if sub == "session":
+        from .session_gate import gate_session
+        doc = gate_session(m, args.kind, args.pid)
+    elif sub in ("platform", "shipping"):
+        from .platform_gate import gate_platform
+        opts = dict(outputs=args.require_output, require_mtp=args.require_mtp, require_clpc=args.require_clpc,
+                    before=args.after_usb[0] if args.after_usb else args.after_sleep, mode=args.sleep_mode,
+                    reconnect=args.after_usb[1] if args.after_usb else None)
+        if sub == "shipping":
+            doc = gates.gate_all(m, platform=opts, duration=args.seconds)
+        else:
+            doc = gate_platform(m, **opts)
+    elif sub == "gpu-scale":
         doc = gates.gate_gpu_scale(m, timeout=args.timeout)
     elif sub == "video":
         doc = gates.gate_video(m, timeout=args.timeout)
     elif sub == "power":
-        doc = gates.gate_power(m, duration=args.seconds, max_pstr_w=args.max_watts)
+        doc = gates.gate_power(m, duration=args.seconds, max_pstr_w=args.max_watts, scenario=args.scenario)
     elif sub == "display":
         doc = gates.gate_display(m, require_external=args.require_external)
     else:
@@ -986,13 +998,31 @@ def parser():
     x.add_argument("--user", help="the desktop user whose PipeWire session to read (default: the sudo user)")
     x.add_argument("--out", help="report path without extension (default: ~user/aurora-dj-check-<time>)")
 
-    g = sub.add_parser("gate", help="shipping validation gates (gpu-scale, video, power, display, all); exit 0/1/2")
+    g = sub.add_parser("gate", help="shipping validation gates (shipping, session, platform, gpu-scale, video, power, display, all); exit 0/1/2")
     gs = g.add_subparsers(dest="gate_cmd")
+    x = gs.add_parser("session", help="check the desktop user's running app without collecting its command line")
+    x.add_argument("kind", choices=("browser", "steam", "proton"))
+    x.add_argument("--pid", type=int, required=True, help="application PID owned by the desktop user")
+    from .platform_gate import output_spec
+    shipping = gs.add_parser("shipping", help="run platform, GPU, video, power and display gates")
+    shipping.add_argument("--seconds", type=float, default=10, help="power sampling duration")
+    platform = gs.add_parser("platform", help="read-only boot inventory and optional same-boot resume check")
+    for x in (platform, shipping):
+        x.add_argument("--require-output", action="append", default=[], type=output_spec,
+                       help="repeat for independent active outputs, e.g. dcp:DP:3840x2160@120")
+        x.add_argument("--require-mtp", action="store_true", help="require keyboard and trackpad (automatic on MacBook)")
+        x.add_argument("--require-clpc", action="store_true", help="require a bound CLPC platform device alongside PMP")
+        transition = x.add_mutually_exclusive_group()
+        transition.add_argument("--after-usb", nargs=2, metavar=("BEFORE.json", "PORT"),
+                                help="verify a software reconnect at the named USB port, e.g. 2-1.4")
+        transition.add_argument("--after-sleep", metavar="BEFORE.json", help="compare with pre-sleep platform JSON")
+        x.add_argument("--sleep-mode", choices=("deep", "s2idle"), default="deep", help="expected resume mode")
     x = gs.add_parser("gpu-scale", help="GPU OPP table, bounded headless workload, busy/fdinfo scaling, 0 new GPU/DART dmesg errors")
     x.add_argument("--timeout", type=float, default=15.0, help="workload deadline in seconds (default 15)")
     x = gs.add_parser("video", help="V4L2 discovery, VA-API VLD check, stateless decode & M2M encode, 0 new V4L2/DART dmesg errors")
     x.add_argument("--timeout", type=float, default=30.0, help="per-probe deadline in seconds (default 30)")
     x = gs.add_parser("power", help="sample macsmc_hwmon power rails and battery at 1 Hz with optional watt/baseline checks")
+    x.add_argument("--scenario", choices=("idle", "browser", "game", "unspecified"), default="unspecified")
     x.add_argument("--seconds", type=float, default=30.0, help="sampling duration in seconds (default 30)")
     x.add_argument("--max-watts", type=float, default=None, help="fail if median Total System Power (PSTR) exceeds this limit")
     x = gs.add_parser("display", help="internal panel and connected external connectors (EDID, modes, VRR/ProMotion, 0 new DCP/DRM errors)")

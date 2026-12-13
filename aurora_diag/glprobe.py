@@ -112,7 +112,7 @@ class Probe:
             return None
         return ctypes.CFUNCTYPE(restype, *argtypes)(addr)
 
-    def display(self, platform):
+    def display(self, platform, render_node=None):
         get_platform = self.proc("eglGetPlatformDisplayEXT", ctypes.c_void_p,
                                  [ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)])
         if platform == "surfaceless":
@@ -123,13 +123,15 @@ class Probe:
             self.gbm = load("gbm")
             if not get_platform or not self.gbm:
                 raise RuntimeError("no GBM platform")
-            nodes = sorted(glob.glob("/dev/dri/renderD*"))
+            nodes = [render_node] if render_node else sorted(glob.glob("/dev/dri/renderD*"))
             if not nodes:
                 raise RuntimeError("no render node")
             fd = os.open(nodes[0], os.O_RDWR | os.O_CLOEXEC)
             self.gbm.gbm_create_device.restype = ctypes.c_void_p
             self.gbm.gbm_create_device.argtypes = [ctypes.c_int]
             dev = self.gbm.gbm_create_device(fd)
+            if not dev:
+                raise RuntimeError("GBM device creation failed")
             return get_platform(EGL_PLATFORM_GBM_KHR, ctypes.c_void_p(dev), None), nodes[0]
         return self.egl.eglGetDisplay(None), None
 

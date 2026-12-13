@@ -362,6 +362,108 @@ class TestGateVideo(GateTestBase):
         self.assertEqual(doc["result"], "fail")
         self.assertEqual(doc["exit"], 2)
 
+    def test_video_h264_falls_back_from_noopenh264_stub_to_v4l2_encoder(self):
+        self._add_v4l2()
+        present = {
+            "v4l2slh264dec", "openh264enc", "v4l2h264enc",
+            "v4l2slh265dec", "v4l2h265enc",
+            "v4l2slvp9dec", "vp9enc",
+            "v4l2slav1dec", "av1enc",
+        }
+        seen_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            prog = os.path.basename(cmd[0])
+            if prog == "vainfo":
+                return mock.Mock(returncode=0, stdout="VAProfileH264High : VAEntrypointVLD\n", stderr="")
+            if prog == "gst-inspect-1.0":
+                return mock.Mock(returncode=0 if cmd[1] in present else 1, stdout="", stderr="")
+            if prog == "gst-launch-1.0" and "openh264enc" in cmd:
+                err = (
+                    "ERROR: from element /GstPipeline:pipeline0/GstOpenh264Enc:gate_enc: "
+                    "Could not initialize supporting library.\n"
+                    "Failed to create OpenH264 encoder.\n"
+                    "ERROR: pipeline doesn't want to preroll.\n"
+                )
+                return mock.Mock(returncode=1, stdout="", stderr=err)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/" + n), \
+             mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(subsystems, "dmesg", return_value=[]):
+            doc = gates.gate_video(Machine(), timeout=5.0, redactor=self._redactor())
+
+        self.assertEqual(doc["result"], "pass")
+        self.assertEqual(doc["exit"], 0)
+        self.assertEqual(doc["details"]["decode"]["h264"]["status"], "pass")
+        self.assertEqual(doc["details"]["decode"]["h264"]["encoder"], "v4l2h264enc")
+        self.assertEqual(doc["details"]["decode"]["h265"]["status"], "pass")
+        self.assertEqual(doc["details"]["decode"]["h265"]["encoder"], "v4l2h265enc")
+        v4l2_h264_cmds = [c for c in seen_cmds if os.path.basename(c[0]) == "gst-launch-1.0" and "v4l2h264enc" in c]
+        self.assertTrue(any("format=NV12" in " ".join(c) for c in v4l2_h264_cmds))
+
+    def test_video_h264_skips_when_only_stub_encoder_exists(self):
+        self._add_v4l2()
+        present = {"v4l2slh264dec", "openh264enc"}
+
+        def fake_run(cmd, **kwargs):
+            prog = os.path.basename(cmd[0])
+            if prog == "vainfo":
+                return mock.Mock(returncode=0, stdout="VAProfileH264High : VAEntrypointVLD\n", stderr="")
+            if prog == "gst-inspect-1.0":
+                return mock.Mock(returncode=0 if cmd[1] in present else 1, stdout="", stderr="")
+            if prog == "gst-launch-1.0" and "openh264enc" in cmd:
+                err = (
+                    "ERROR: from element /GstPipeline:pipeline0/GstOpenh264Enc:gate_enc: "
+                    "Could not initialize supporting library.\n"
+                    "Failed to create OpenH264 encoder.\n"
+                    "ERROR: pipeline doesn't want to preroll.\n"
+                )
+                return mock.Mock(returncode=1, stdout="", stderr=err)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/" + n), \
+             mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(subsystems, "dmesg", return_value=[]):
+            doc = gates.gate_video(Machine(), timeout=5.0, redactor=self._redactor())
+
+        self.assertEqual(doc["details"]["decode"]["h264"]["status"], "skip")
+        hrow = next(c for c in doc["checks"] if c["name"] == "video.decode.h264")
+        self.assertEqual(hrow["level"], "skip")
+        self.assertNotEqual(doc["result"], "fail")
+
+    def test_video_h264_real_decoder_error_still_fails(self):
+        self._add_v4l2()
+        present = {"v4l2slh264dec", "openh264enc", "v4l2h264enc"}
+
+        def fake_run(cmd, **kwargs):
+            prog = os.path.basename(cmd[0])
+            if prog == "vainfo":
+                return mock.Mock(returncode=0, stdout="VAProfileH264High : VAEntrypointVLD\n", stderr="")
+            if prog == "gst-inspect-1.0":
+                return mock.Mock(returncode=0 if cmd[1] in present else 1, stdout="", stderr="")
+            if prog == "gst-launch-1.0" and "v4l2slh264dec" in cmd:
+                err = (
+                    "ERROR: from element /GstPipeline:pipeline0/GstV4l2SlH264Dec:gate_dec: "
+                    "Failed to allocate output buffer.\n"
+                    "ERROR: pipeline doesn't want to preroll.\n"
+                )
+                return mock.Mock(returncode=1, stdout="", stderr=err)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/" + n), \
+             mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(subsystems, "dmesg", return_value=[]):
+            doc = gates.gate_video(Machine(), timeout=5.0, redactor=self._redactor())
+
+        self.assertEqual(doc["result"], "fail")
+        self.assertEqual(doc["exit"], 2)
+        self.assertEqual(doc["details"]["decode"]["h264"]["status"], "fail")
+        hrow = next(c for c in doc["checks"] if c["name"] == "video.decode.h264")
+        self.assertEqual(hrow["level"], "fail")
+        self.assertIn("gate_dec", hrow["reason"])
+
 
 class TestGatePower(GateTestBase):
     def _add_power(self, pstr_uw=6_500_000, pdbr_uw=1_500_000):
@@ -401,7 +503,7 @@ class TestGatePower(GateTestBase):
     def test_power_matching_baseline(self):
         self._build_base_tree(compat=b"apple,j616s\0apple,t6040\0apple,arm-platform\0")
         self._add_power(pstr_uw=5_000_000, pdbr_uw=1_000_000)
-        doc = gates.gate_power(Machine(), duration=0.0, redactor=self._redactor())
+        doc = gates.gate_power(Machine(), duration=0.0, redactor=self._redactor(), scenario="idle")
         self.assertTrue(doc["details"]["baseline"]["matches"])
         self.assertIn("delta_pct", doc["details"]["baseline"])
         self.assertEqual(doc["exit"], 0)
