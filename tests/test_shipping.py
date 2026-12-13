@@ -71,6 +71,170 @@ class PlatformTests(GateTestBase):
         _w(self.root, "/sys/class/input/event0/device/name", "USB Keyboard")
         self.assertEqual(self.gate()["exit"], 2)
 
+    def test_m1_m2_macbook_spi_hid_and_no_pmp_passes(self):
+        _w(self.root, "/proc/device-tree/compatible", b"apple,j316s\0apple,t6000\0apple,arm-platform\0")
+        _w(self.root, "/proc/device-tree/model", b"Apple MacBook Pro (16-inch, M1 Pro, 2021)\0")
+        _w(self.root, "/proc/device-tree/soc/spi@23510c000/input@0/compatible", b"apple,spi-hid-transport\0")
+        _w(self.root, "/proc/device-tree/soc/pmp@0/compatible", b"apple,t6000-pmp-v2\0")
+        _w(self.root, "/proc/device-tree/soc/pmp@0/status", b"disabled\0")
+        os.unlink(sysfs.root("/sys/bus/platform/devices/a.pmp/driver"))
+        os.rmdir(sysfs.root("/sys/bus/platform/devices/a.pmp"))
+        _w(self.root, "/sys/class/input/event0/device/name", "Apple SPI Keyboard")
+        _w(self.root, "/sys/class/input/event1/device/name", "Apple SPI Trackpad")
+
+        radios = dict(hci=True, powered=True, wifi=True, linked=True)
+        with mock.patch.object(gates, "_kms_connectors", return_value=self.kms), \
+                mock.patch.object(platform, "_radios", return_value=radios), \
+                mock.patch.object(platform, "_kernel", return_value={"first_dcp_s": 1}):
+            d = platform.gate_platform(Machine(), self.specs, redactor=self._redactor())
+        self.assertEqual(d["exit"], 0, d["checks"])
+        self.assertEqual(d["details"]["input"], {"transport": "spi", "keyboard": True, "trackpad": True})
+        by_name = {c["name"]: c for c in d["checks"]}
+        self.assertEqual(by_name["spi.keyboard"]["level"], "pass")
+        self.assertEqual(by_name["spi.trackpad"]["level"], "pass")
+        self.assertEqual(by_name["pmp"]["level"], "pass")
+        self.assertIn("not applicable", by_name["pmp"]["reason"])
+
+        # Missing SPI trackpad must fail on SPI-HID MacBook.
+        _w(self.root, "/sys/class/input/event1/device/name", "USB Mouse")
+        with mock.patch.object(gates, "_kms_connectors", return_value=self.kms), \
+                mock.patch.object(platform, "_radios", return_value=radios), \
+                mock.patch.object(platform, "_kernel", return_value={"first_dcp_s": 1}):
+            bad = platform.gate_platform(Machine(), self.specs, redactor=self._redactor())
+        self.assertEqual(bad["exit"], 2)
+        self.assertEqual({c["name"]: c["level"] for c in bad["checks"]}["spi.trackpad"], "fail")
+
+    def test_desktop_without_builtin_input_or_pmp_passes(self):
+        _w(self.root, "/proc/device-tree/compatible", b"apple,j473\0apple,t8112\0apple,arm-platform\0")
+        _w(self.root, "/proc/device-tree/model", b"Apple Mac mini (M2, 2023)\0")
+        os.unlink(sysfs.root("/sys/bus/platform/devices/a.pmp/driver"))
+        os.rmdir(sysfs.root("/sys/bus/platform/devices/a.pmp"))
+        _w(self.root, "/sys/class/input/event0/device/name", "USB Keyboard")
+        _w(self.root, "/sys/class/input/event1/device/name", "USB Mouse")
+        radios = dict(hci=True, powered=True, wifi=True, linked=True)
+        with mock.patch.object(gates, "_kms_connectors", return_value=self.kms), \
+                mock.patch.object(platform, "_radios", return_value=radios), \
+                mock.patch.object(platform, "_kernel", return_value={"first_dcp_s": 1}):
+            d = platform.gate_platform(Machine(), self.specs, redactor=self._redactor())
+        self.assertEqual(d["exit"], 0, d["checks"])
+        names = {c["name"] for c in d["checks"]}
+        self.assertFalse(any(n.startswith(("mtp.", "spi.")) for n in names))
+
+    def test_mtp_and_pmp_enforced_when_present_in_dt(self):
+        _w(self.root, "/proc/device-tree/soc/mtp@0/compatible", b"apple,t6041-mtp\0apple,mtp\0")
+        _w(self.root, "/proc/device-tree/soc/pmp@0/compatible", b"apple,t6041-pmp-v2\0apple,t6000-pmp-v2\0")
+        self.assertEqual(self.gate()["exit"], 0)
+
+        # Unbound PMP must fail when PMP is in DT.
+        os.unlink(sysfs.root("/sys/bus/platform/devices/a.pmp/driver"))
+        os.rmdir(sysfs.root("/sys/bus/platform/devices/a.pmp"))
+        d = self.gate()
+        self.assertEqual(d["exit"], 2)
+        self.assertEqual({c["name"]: c["level"] for c in d["checks"]}["pmp"], "fail")
+
+        # Restore PMP, but substitute SPI keyboard on MTP MacBook: must fail.
+        link = sysfs.root("/sys/bus/platform/devices/a.pmp/driver")
+        os.makedirs(os.path.dirname(link))
+        os.symlink("apple_pmp", link)
+        _w(self.root, "/sys/class/input/event0/device/name", "Apple SPI Keyboard")
+        d = self.gate()
+        self.assertEqual(d["exit"], 2)
+        self.assertEqual({c["name"]: c["level"] for c in d["checks"]}["mtp.keyboard"], "fail")
+
+    def test_fans_present_and_fanless(self):
+        # Fanless Mac (no fan*_input): clean not-applicable pass.
+        d = self.gate()
+        self.assertEqual(d["exit"], 0, d["checks"])
+        self.assertFalse(d["details"]["fans"]["present"])
+        by_name = {c["name"]: c for c in d["checks"]}
+        self.assertEqual(by_name["fans"]["level"], "pass")
+        self.assertIn("fanless", by_name["fans"]["reason"])
+
+        # Fan-equipped Mac: sane fan passes.
+        _w(self.root, "/sys/class/hwmon/hwmon1/name", "macsmc_hwmon")
+        _w(self.root, "/sys/class/hwmon/hwmon1/fan1_label", "Left Fan")
+        _w(self.root, "/sys/class/hwmon/hwmon1/fan1_input", "2100")
+        _w(self.root, "/sys/class/hwmon/hwmon1/fan1_min", "1200")
+        _w(self.root, "/sys/class/hwmon/hwmon1/fan1_max", "5800")
+        d = self.gate()
+        self.assertEqual(d["exit"], 0, d["checks"])
+        self.assertTrue(d["details"]["fans"]["present"])
+        self.assertEqual(d["details"]["fans"]["count"], 1)
+        self.assertEqual({c["name"]: c["level"] for c in d["checks"]}["fans"], "pass")
+
+        # Inverted min > max fails.
+        _w(self.root, "/sys/class/hwmon/hwmon1/fan1_min", "6000")
+        d = self.gate()
+        self.assertEqual(d["exit"], 2)
+        self.assertEqual({c["name"]: c["level"] for c in d["checks"]}["fans"], "fail")
+
+        # Negative RPM fails.
+        _w(self.root, "/sys/class/hwmon/hwmon1/fan1_min", "1200")
+        _w(self.root, "/sys/class/hwmon/hwmon1/fan1_input", "-10")
+        d = self.gate()
+        self.assertEqual(d["exit"], 2)
+        self.assertEqual({c["name"]: c["level"] for c in d["checks"]}["fans"], "fail")
+
+        # Unreadable RPM fails.
+        _w(self.root, "/sys/class/hwmon/hwmon1/fan1_input", "invalid")
+        d = self.gate()
+        self.assertEqual(d["exit"], 2)
+        self.assertEqual({c["name"]: c["level"] for c in d["checks"]}["fans"], "fail")
+
+    def test_thermal_bounds_ignores_inactive_power_gated_sensors(self):
+        # Simulate J615 M3 Air idle power-gated GPU die sensors reporting
+        # negative or zero readings alongside valid positive sensors.
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp1_label", "SoC die")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp1_input", "40750")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp2_label", "Battery")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp2_input", "35000")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp3_label", "SoC die Tg0D")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp3_input", "-2849")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp4_label", "SoC die Tg0P")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp4_input", "-2849")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp5_label", "Idle Zero")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp5_input", "0")
+
+        d = self.gate()
+        self.assertEqual(d["exit"], 0, d["checks"])
+        p = d["details"]["power"]
+        self.assertEqual(p["sensors"], 2)
+        self.assertEqual(p["ignored_inactive"], 3)
+        self.assertEqual(p["min_C"], 35.0)
+        self.assertEqual(p["peak_C"], 40.75)
+        self.assertEqual(p["out_of_range"], [])
+        by_name = {c["name"]: c for c in d["checks"]}
+        self.assertEqual(by_name["thermal.readings"]["level"], "pass")
+        self.assertIn("2 hwmon channels", by_name["thermal.readings"]["reason"])
+        self.assertEqual(by_name["thermal.bounds"]["level"], "pass")
+
+    def test_thermal_sanity_bounds(self):
+        d = self.gate()
+        self.assertEqual(d["exit"], 0, d["checks"])
+        self.assertEqual({c["name"]: c["level"] for c in d["checks"]}["thermal.bounds"], "pass")
+
+        for label, raw in (("SoC Die", "115000"), ("Bogus High", "200000"), ("Threshold", "110000")):
+            _w(self.root, "/sys/class/hwmon/hwmon0/temp2_label", label)
+            _w(self.root, "/sys/class/hwmon/hwmon0/temp2_input", raw)
+            with self.subTest(raw=raw):
+                bad = self.gate()
+                self.assertEqual(bad["exit"], 2)
+                self.assertEqual({c["name"]: c["level"] for c in bad["checks"]}["thermal.bounds"], "fail")
+                self.assertEqual(len(bad["details"]["power"]["out_of_range"]), 1)
+                self.assertEqual(bad["details"]["power"]["out_of_range"][0]["sensor"], label)
+
+        # All-inactive (<= 0 only, zero valid positive channels) must fail.
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp1_input", "-2849")
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp2_input", "0")
+        bad = self.gate()
+        self.assertEqual(bad["exit"], 2)
+        self.assertEqual(bad["details"]["power"]["sensors"], 0)
+        self.assertEqual(bad["details"]["power"]["ignored_inactive"], 2)
+        self.assertEqual(bad["details"]["power"]["out_of_range"], [])
+        by_name = {c["name"]: c["level"] for c in bad["checks"]}
+        self.assertEqual(by_name["thermal.readings"], "fail")
+        self.assertEqual(by_name["thermal.bounds"], "fail")
+
     def test_kernel_journal_fallback(self):
         log = "[    1.020] mac kernel: apple-drm display-subsystem: bound 0.dcp"
         ring = "[  31.23] PM: suspend entry (deep)\n[  33.4] PM: suspend exit"

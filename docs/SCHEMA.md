@@ -337,10 +337,16 @@ Exit codes: `0` pass, `1` warn or skip, `2` fail. Every probe is bounded with
 `privacy.Redactor` (`redacted: true`).
 
 - `shipping` combines `platform` and the four `all` gates, with subdocuments under `gates`.
-- `platform` reports active KMS routes and modes, first DCP bind time, MTP endpoints,
-  radio state, thermal readings, PMP/CLPC bindings, USB product IDs and addresses by
-  port, and suspend counters with a per-boot fingerprint. Optional comparisons use
-  a passing platform document or the platform member of a shipping document.
+- `platform` reports active KMS routes and modes, first DCP bind time, built-in
+  laptop input endpoints (`apple mtp ` or `apple spi ` selected from live DT),
+  radio state, thermal readings with sanity bounds (inactive/power-gated
+  `<= 0 C` channels ignored; active channels must be `< 110 C` with at least
+  one valid positive channel), optional
+  `fans` telemetry (`present`, `count`, `fans`, `invalid`; not applicable on
+  fanless Macs), DT-gated PMP and optional CLPC bindings, USB product IDs and
+  addresses by port, and suspend counters with a per-boot fingerprint. Optional
+  comparisons use a passing platform document or the platform member of a
+  shipping document.
 - `session` reports a selected desktop application's mapping flags, CPU activity
   and SME/SVE availability. See [post-install qualification](SHIPPING.md) for scope.
 - `gpu-scale`: discovers DRM render devices, DT `opp-table-gpu` frequencies, and
