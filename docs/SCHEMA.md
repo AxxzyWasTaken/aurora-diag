@@ -308,3 +308,51 @@ the capture so abandoned readers cannot accumulate. Metadata has a separate
 read overhead and scheduling. Exit 0 means all inputs matched and all intervals
 were measurable; exit 1 means absent/unknown input or a continuity anomaly;
 argument errors exit 2. These exit codes never classify an IRQ rate as a defect.
+
+## gate (`aurora-diag gate <gpu-scale|video|power|display|all> --json`)
+
+One redacted document, `schema: "aurora-diag/gate"`, `version: 1`:
+
+```json
+{
+  "schema": "aurora-diag/gate",
+  "version": 1,
+  "gate": "gpu-scale" | "video" | "power" | "display" | "all",
+  "generated": "2026-12-12T22:00:00Z",
+  "host": "<host>",
+  "kernel": "7.3.0-aurora",
+  "machine": {"compatible": [...], "model": "...", "board": "...", "soc": "...", "apple": true, "firmware": {...}},
+  "result": "pass" | "warn" | "skip" | "fail",
+  "exit": 0 | 1 | 2,
+  "counts": {"pass": 3, "warn": 0, "skip": 0, "fail": 0},
+  "checks": [{"name": "gpu.discovery", "level": "pass" | "warn" | "skip" | "fail", "reason": "..."}],
+  "details": {...},
+  "elapsed_s": 0.42,
+  "redacted": true
+}
+```
+
+Exit codes: `0` pass, `1` warn or skip, `2` fail. Every probe is bounded with
+`probe.timed`, and all strings in the returned document pass through
+`privacy.Redactor` (`redacted: true`).
+
+- `gpu-scale`: discovers DRM render devices, DT `opp-table-gpu` frequencies, and
+  samples `agx_stats` (`busy_ns`) plus `/proc/*/fdinfo` (`drm-engine-*`) before,
+  during, and after a bounded headless workload (`gpubench-vk` or `vulkaninfo`),
+  verifying activity rises under load, returns to idle, and produces 0 new
+  GPU/DART errors in `dmesg`.
+- `video`: discovers AVD/AVE V4L2 nodes, checks `vainfo` for `VAEntrypointVLD`,
+  runs bounded stateless GStreamer decode checks (`v4l2slh264dec`,
+  `v4l2slh265dec`, `v4l2slvp9dec`, `v4l2slav1dec` to `fakesink`) and ffmpeg V4L2
+  M2M encode checks (`h264_v4l2m2m`, `hevc_v4l2m2m` to `null`), and verifies 0
+  new V4L2/DART errors in `dmesg`.
+- `power`: samples `macsmc_hwmon` power rails (`Total System Power`/`PSTR`,
+  `SMC PDBR`, `Heatpipe Power`, `SMC PMVC`, `SMC PZC0`) and battery `power_now`
+  at 1 Hz (`--seconds`), reports min/median/max plus `non_display_W = PSTR - PDBR`,
+  and optionally checks `--max-watts` and the matching board's macOS baseline.
+- `display`: validates the internal panel (when present) and every connected
+  external connector (`display.external_connectors()`, EDID parseability without
+  serial numbers, active/available modes, VRR/ProMotion/link-status properties,
+  `--require-external`), plus 0 new DCP/DRM errors in `dmesg`.
+- `all`: runs `gpu-scale`, `video`, `power`, and `display` in sequence and
+  includes per-gate documents under `"gates"`.
