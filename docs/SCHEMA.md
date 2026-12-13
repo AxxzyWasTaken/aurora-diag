@@ -309,7 +309,7 @@ read overhead and scheduling. Exit 0 means all inputs matched and all intervals
 were measurable; exit 1 means absent/unknown input or a continuity anomaly;
 argument errors exit 2. These exit codes never classify an IRQ rate as a defect.
 
-## gate (`aurora-diag gate <gpu-scale|video|power|display|all> --json`)
+## gate (`aurora-diag gate <shipping|platform|session|gpu-scale|video|power|display|all> --json`)
 
 One redacted document, `schema: "aurora-diag/gate"`, `version: 1`:
 
@@ -317,7 +317,7 @@ One redacted document, `schema: "aurora-diag/gate"`, `version: 1`:
 {
   "schema": "aurora-diag/gate",
   "version": 1,
-  "gate": "gpu-scale" | "video" | "power" | "display" | "all",
+  "gate": "shipping" | "platform" | "session" | "gpu-scale" | "video" | "power" | "display" | "all",
   "generated": "2026-12-12T22:00:00Z",
   "host": "<host>",
   "kernel": "7.3.0-aurora",
@@ -336,20 +336,27 @@ Exit codes: `0` pass, `1` warn or skip, `2` fail. Every probe is bounded with
 `probe.timed`, and all strings in the returned document pass through
 `privacy.Redactor` (`redacted: true`).
 
+- `shipping` combines `platform` and the four `all` gates, with subdocuments under `gates`.
+- `platform` reports active KMS routes and modes, first DCP bind time, MTP endpoints,
+  radio state, thermal readings, PMP/CLPC bindings, USB product IDs and addresses by
+  port, and suspend counters with a per-boot fingerprint. Optional comparisons use
+  a passing platform document or the platform member of a shipping document.
+- `session` reports a selected desktop application's mapping flags, CPU activity
+  and SME/SVE availability. See [post-install qualification](SHIPPING.md) for scope.
 - `gpu-scale`: discovers DRM render devices, DT `opp-table-gpu` frequencies, and
   samples `agx_stats` (`busy_ns`) plus `/proc/*/fdinfo` (`drm-engine-*`) before,
-  during, and after a bounded headless workload (`gpubench-vk` or `vulkaninfo`),
+  during, and after a bounded headless workload (ES 3.1 compute with readback on the Apple render node, or `gpubench-vk`),
   verifying activity rises under load, returns to idle, and produces 0 new
   GPU/DART errors in `dmesg`.
 - `video`: discovers AVD/AVE V4L2 nodes, checks `vainfo` for `VAEntrypointVLD`,
   runs bounded stateless GStreamer decode checks (`v4l2slh264dec`,
   `v4l2slh265dec`, `v4l2slvp9dec`, `v4l2slav1dec` to `fakesink`) and ffmpeg V4L2
   M2M encode checks (`h264_v4l2m2m`, `hevc_v4l2m2m` to `null`), and verifies 0
-  new V4L2/DART errors in `dmesg`.
+  new V4L2/DART errors in `dmesg`. Missing GStreamer paths can use FFmpeg VA-API with five hardware frame downloads.
 - `power`: samples `macsmc_hwmon` power rails (`Total System Power`/`PSTR`,
   `SMC PDBR`, `Heatpipe Power`, `SMC PMVC`, `SMC PZC0`) and battery `power_now`
   at 1 Hz (`--seconds`), reports min/median/max plus `non_display_W = PSTR - PDBR`,
-  and optionally checks `--max-watts` and the matching board's macOS baseline.
+  and optionally checks `--max-watts`. Only `--scenario idle` uses the matching macOS idle baseline.
 - `display`: validates the internal panel (when present) and every connected
   external connector (`display.external_connectors()`, EDID parseability without
   serial numbers, active/available modes, VRR/ProMotion/link-status properties,

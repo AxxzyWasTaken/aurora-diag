@@ -17,7 +17,7 @@ install:
 	install -m755 bin/aurora-diag $(DESTDIR)$(PREFIX)/bin/aurora-diag
 	install -m755 bin/aurora-panic-log $(DESTDIR)$(PREFIX)/bin/aurora-panic-log
 	install -Dm644 data/org.aurorasilicon.Diag.desktop $(DESTDIR)$(PREFIX)/share/applications/org.aurorasilicon.Diag.desktop
-	install -m644 README.md docs/LOG.md docs/SCHEMA.md docs/COMPLIANCE.md docs/MORNING-TESTS.md $(DESTDIR)$(PREFIX)/share/doc/aurora-diag/
+	install -m644 README.md docs/LOG.md docs/SCHEMA.md docs/COMPLIANCE.md docs/MORNING-TESTS.md docs/SHIPPING.md $(DESTDIR)$(PREFIX)/share/doc/aurora-diag/
 
 # For machines that run aurora-diag while it is replaced (a fleet install
 # over ssh): the new tree goes into its own release directory, is synced,

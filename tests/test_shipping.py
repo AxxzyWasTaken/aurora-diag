@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: MIT
+import copy
+import json
+import os
+import unittest
+from unittest import mock
+
+from aurora_diag import gates, glload, platform_gate as platform, session_gate, sysfs
+from aurora_diag.machine import Machine
+from test_gates import GateTestBase, _w
+
+
+class PlatformTests(GateTestBase):
+    def setUp(self):
+        super().setUp()
+        self.kms = {}
+        for card, name, driver, crtc, hz in ((1, "DP-1", "apple-drm", 47, 120),
+                                              (1, "DP-2", "apple-drm", 60, 119.88),
+                                              (2, "HDMI-A-2", "nvidia", 47, 239.99)):
+            full = "card%d-%s" % (card, name)
+            for attr, val in (("status", "connected"), ("enabled", "enabled"), ("dpms", "On")):
+                _w(self.root, "/sys/class/drm/%s/%s" % (full, attr), val)
+            link = sysfs.root("/sys/class/drm/card%d/device/driver" % card)
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            if not os.path.lexists(link):
+                os.symlink(driver, link)
+            mode = {"w": 3840, "h": 2160, "refresh_Hz": hz}
+            self.kms[full] = {"crtc": {"id": crtc, "mode": mode}}
+        for n, name in enumerate(("Apple MTP keyboard Keyboard", "Apple MTP multi-touch")):
+            _w(self.root, "/sys/class/input/event%d/device/name" % n, name)
+        for node, drv in (("a.pmp", "apple_pmp"), ("a:performance-controller@3", "apple-clpc")):
+            link = sysfs.root("/sys/bus/platform/devices/%s/driver" % node)
+            os.makedirs(os.path.dirname(link))
+            os.symlink(drv, link)
+        _w(self.root, "/sys/class/hwmon/hwmon0/temp1_input", "45500")
+        _w(self.root, "/proc/sys/kernel/random/boot_id", "secret-bootid")
+        for key, value in (("idVendor", "abcd"), ("idProduct", "1234"), ("serial", "private"),
+                           ("devnum", "4"), ("authorized", "1")):
+            _w(self.root, "/sys/bus/usb/devices/1-2/" + key, value)
+        self.specs = ["dcp:DP:3840x2160@120"] * 2 + ["nvidia:HDMI:3840x2160@240"]
+
+    def gate(self):
+        radios = dict(hci=True, powered=True, wifi=True, linked=True)
+        with mock.patch.object(gates, "_kms_connectors", return_value=self.kms), \
+                mock.patch.object(platform, "_radios", return_value=radios), \
+                mock.patch.object(platform, "_kernel", return_value={"first_dcp_s": 1}):
+            return platform.gate_platform(Machine(), self.specs, require_clpc=True, redactor=self._redactor())
+
+    def test_independent_pipes_and_privacy(self):
+        d = self.gate()
+        self.assertEqual(d["exit"], 0, d["checks"])
+        self.assertNotIn("secret-bootid", json.dumps(d))
+        self.assertNotIn("private", json.dumps(d))
+        self.assertEqual(d["details"]["power"]["peak_C"], 45.5)
+
+    def test_egpu_cannot_replace_dcp_or_clone(self):
+        self.kms["card1-DP-2"]["crtc"]["id"] = 47
+        self.assertEqual(self.gate()["exit"], 2)
+        _w(self.root, "/sys/class/drm/card1-DP-2/status", "disconnected")
+        self.assertEqual(self.gate()["exit"], 2)
+
+    def test_preferred_mode_or_disabled_screen_cannot_pass(self):
+        _w(self.root, "/sys/class/drm/card1-DP-1/modes", "3840x2160")
+        self.kms["card1-DP-1"]["crtc"]["mode"]["refresh_Hz"] = 60
+        self.assertEqual(self.gate()["exit"], 2)
+        self.kms["card1-DP-1"]["crtc"]["mode"]["refresh_Hz"] = 120
+        _w(self.root, "/sys/class/drm/card1-DP-1/dpms", "Off")
+        self.assertEqual(self.gate()["exit"], 2)
+
+    def test_external_keyboard_cannot_substitute(self):
+        _w(self.root, "/sys/class/input/event0/device/name", "USB Keyboard")
+        self.assertEqual(self.gate()["exit"], 2)
+
+    def test_kernel_journal_fallback(self):
+        log = "[    1.020] mac kernel: apple-drm display-subsystem: bound 0.dcp"
+        ring = "[  31.23] PM: suspend entry (deep)\n[  33.4] PM: suspend exit"
+        with mock.patch.object(gates, "_run_cmd", side_effect=[(0, ring, "", None), (0, log, "", None)]), \
+                mock.patch("shutil.which", return_value="journalctl"):
+            self.assertEqual(platform._kernel(), dict(first_dcp_s=1.02, entry_s=31.23, exit_s=33.4, mode="deep"))
+
+    def baseline(self):
+        doc = self.gate()
+        doc["details"]["sleep"].update(success=1, fail=0, suspended_s=4, monotonic_s=10)
+        path = os.path.join(self.tmp.name, "before.json")
+        with open(path, "w") as stream:
+            json.dump(doc, stream)
+        now = doc["details"]
+        now["sleep"].update(success=2, suspended_s=12, monotonic_s=30)
+        now["kernel"].update(mode="deep", entry_s=15, exit_s=20)
+        return path, now
+
+    def test_real_resume_required(self):
+        path, now = self.baseline()
+        self.assertIn("8.00s", platform._compare(path, "deep", now))
+        for group, key, val in (("sleep", "boot", "new"), ("sleep", "success", 1), ("sleep", "fail", 1),
+                                ("sleep", "suspended_s", 4), ("kernel", "mode", "s2idle"),
+                                ("kernel", "entry_s", 9), ("kernel", "exit_s", 11), ("input", "keyboard", False)):
+            bad = copy.deepcopy(now)
+            bad[group][key] = val
+            with self.subTest(key=key), self.assertRaises(platform.Mismatch):
+                platform._compare(path, "deep", bad)
+        for key in ("usb", "outputs"):
+            bad = copy.deepcopy(now)
+            bad[key].clear()
+            with self.assertRaises(platform.Mismatch):
+                platform._compare(path, "deep", bad)
+
+    def test_usb_reenumeration(self):
+        path, now = self.baseline()
+        with self.assertRaises(platform.Mismatch):
+            platform._compare(path, "deep", now, "1-2")
+        now["usb"]["1-2"]["address"] += 1
+        self.assertIn("enumerated", platform._compare(path, "deep", now, "1-2"))
+
+    def test_session(self):
+        _w(self.root, "/proc/cpuinfo", "Features : fp asimd sme")
+        _w(self.root, "/proc/72/maps", "/private/Proton 9/ntdll.dll\n/d3d12.dll\n/libvulkan.so")
+        with mock.patch("os.geteuid", return_value=os.getuid()), \
+                mock.patch.object(session_gate, "_process", side_effect=[(5, 4), (5, 6), (5, 6), (6, 9)]), \
+                mock.patch("time.sleep"):
+            state = session_gate._evidence(72)
+            self.assertTrue(all(state[k] for k in ("proton", "wine", "vulkan", "graphics")))
+            self.assertNotIn("private", json.dumps(state))
+            self.assertFalse(session_gate._evidence(72))
+
+
+class WorkloadTests(unittest.TestCase):
+    def test_vaapi_requires_five_downloads(self):
+        for count in (0, 4, 5):
+            output = "0, 1, 2, 3, 4, 0x12345678\n" * count
+            with mock.patch.object(gates, "_run_cmd", side_effect=[(0, "", "", None), (0, output, "", None)]) as run:
+                status, _ = gates._va_decode("ffmpeg", "/dev/dri/renderD128", "av1", 3)
+                self.assertEqual(status, "pass" if count == 5 else "fail")
+                self.assertIn("hwdownload,format=nv12", run.call_args.args[0])
+                self.assertFalse(os.path.exists(run.call_args_list[0].args[0][-1]))
+
+    def test_vulkaninfo_is_not_a_workload(self):
+        with mock.patch("shutil.which", side_effect=lambda name: name if name == "vulkaninfo" else None):
+            self.assertIsNone(gates._pick_gpu_workload(None)[0])
+
+    def test_compute_counter(self):
+        with mock.patch.object(gates.gpu, "driver_attrs", return_value={}), \
+                mock.patch.object(gates.gpu, "fdinfo_clients", return_value=[]), \
+                mock.patch.object(sysfs, "read_timeout", return_value="compute: count 9 prefixes 9 busy_us 850 max_us 44"):
+            sample = gates._gpu_sample({"path": "/gpu", "driver": "aurora-g16"})
+            self.assertEqual(sample["compute_ns"], 850000)
+        self.assertNotEqual(glload.expected(0), glload.expected(1))
+
+
+class ShippingCli(GateTestBase):
+    def test_combined_exit(self):
+        from aurora_diag import cli
+        import io
+        stream = io.StringIO()
+        ok = {"checks": [gates._row("stub", "pass", "ok")]}
+        with mock.patch.object(gates, "gate_gpu_scale", return_value=ok), \
+                mock.patch.object(gates, "gate_video", return_value=ok), \
+                mock.patch.object(gates, "gate_display", return_value=ok), \
+                mock.patch.object(gates, "gate_power", return_value=ok), \
+                mock.patch.object(platform, "_kernel", return_value={}), \
+                mock.patch("sys.stdout", stream):
+            rc = cli.main(["gate", "shipping", "--require-output", "dcp:DP:3840x2160@120", "--json"])
+        self.assertEqual(rc, 2)
+        doc = json.loads(stream.getvalue())
+        self.assertEqual(doc["gate"], "shipping")
+        self.assertEqual(doc["gates"]["platform"]["exit"], 2)
+        self.assertEqual(len(doc["gates"]), 5)
